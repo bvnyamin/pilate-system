@@ -22,7 +22,7 @@ class SesionForm(forms.ModelForm):
         model = Sesion
         fields = ["fecha", "hora", "nombre", "observaciones"]
         widgets = {
-            "fecha": forms.DateInput(attrs={"type": "date", "data-session-date": "true"}),
+            "fecha": forms.DateInput(format="%Y-%m-%d", attrs={"type": "date", "data-session-date": "true"}),
             "hora": forms.Select(attrs={"data-session-time": "true"}),
             "observaciones": forms.Textarea(attrs={"rows": 3}),
         }
@@ -73,6 +73,36 @@ class SesionForm(forms.ModelForm):
         if fecha and Sesion.objects.filter(fecha=fecha, hora=hora).exclude(pk=self.instance.pk).exists():
             raise forms.ValidationError("Ese horario ya está ocupado para la fecha seleccionada.")
         return hora
+
+
+class SesionesForm(SesionForm):
+    hora = forms.TypedMultipleChoiceField(
+        choices=(), coerce=time.fromisoformat, label="Horas de inicio",
+    )
+
+    def clean_hora(self):
+        horas = self.cleaned_data["hora"]
+        fecha = self.cleaned_data.get("fecha")
+        if fecha and Sesion.objects.filter(fecha=fecha, hora__in=horas).exists():
+            raise forms.ValidationError("Algún horario ya está ocupado. Revisa la selección.")
+        return sorted(set(horas))
+
+    def _post_clean(self):
+        # El modelo representa una sesión. Validamos cada horario por separado.
+        if self.errors:
+            return
+        from django.core.exceptions import ValidationError
+        for hora in self.cleaned_data["hora"]:
+            sesion = Sesion(
+                fecha=self.cleaned_data["fecha"], hora=hora,
+                nombre=self.cleaned_data["nombre"],
+                observaciones=self.cleaned_data.get("observaciones", ""),
+            )
+            try:
+                sesion.full_clean()
+            except ValidationError as error:
+                self.add_error(None, "; ".join(error.messages))
+                break
 
 
 class HorarioEstudioForm(forms.ModelForm):

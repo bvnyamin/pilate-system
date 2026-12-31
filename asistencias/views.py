@@ -3,7 +3,7 @@ from urllib.parse import parse_qsl, urlencode
 
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -15,7 +15,7 @@ from django.utils.dateparse import parse_date
 from config.pagination import ListPaginator
 from mensualidades.models import ClientePlan
 
-from .forms import AsistenciaFormSet, AsistenciaRowForm, HorarioEstudioForm, SesionForm
+from .forms import AsistenciaFormSet, AsistenciaRowForm, HorarioEstudioForm, SesionForm, SesionesForm
 from .models import Asistencia, HorarioEstudio, RecuperacionClase, Sesion
 from .horarios import horas_inicio_permitidas, periodos_clases
 
@@ -93,7 +93,7 @@ class SesionListView(LoginRequiredMixin, ListView):
 
 class SesionCreateView(LoginRequiredMixin, CreateView):
     model = Sesion
-    form_class = SesionForm
+    form_class = SesionesForm
     template_name = "asistencias/session_form.html"
     extra_context = {"page_title": "Nueva sesión"}
 
@@ -103,9 +103,23 @@ class SesionCreateView(LoginRequiredMixin, CreateView):
         return initial
 
     def form_valid(self, form):
-        response = super().form_valid(form)
-        messages.success(self.request, "Sesión creada. Ya puedes registrar la asistencia.")
-        return response
+        datos = form.cleaned_data
+        try:
+            with transaction.atomic():
+                sesiones = [
+                    Sesion.objects.create(
+                        fecha=datos["fecha"], hora=hora, nombre=datos["nombre"],
+                        observaciones=datos.get("observaciones", ""),
+                    ) for hora in datos["hora"]
+                ]
+        except IntegrityError:
+            form.add_error("hora", "Un horario acaba de ocuparse. Revisa la selección y vuelve a guardar.")
+            return self.form_invalid(form)
+        self.object = sesiones[0]
+        messages.success(self.request, f"Sesiones creadas: {len(sesiones)}. Ya puedes registrar la asistencia.")
+        if len(sesiones) > 1:
+            return redirect(reverse("asistencias:list") + f"?fecha={datos['fecha'].isoformat()}")
+        return redirect(self.get_success_url())
 
     def get_success_url(self):
         return reverse("asistencias:roster", kwargs={"pk": self.object.pk})
@@ -267,6 +281,10 @@ class SesionRosterView(LoginRequiredMixin, View):
             asistencia_origen__cliente_plan_id__in=plan_ids,
             asistencia_origen__sesion__fecha__year=sesion.fecha.year,
             asistencia_origen__sesion__fecha__month=sesion.fecha.month,
+            asistencia_origen__sesion__fecha__lte=sesion.fecha,
+        ).exclude(
+            asistencia_origen__sesion__fecha=sesion.fecha,
+            asistencia_origen__sesion__hora__gte=sesion.hora,
         ).values_list("asistencia_origen__cliente_plan_id", flat=True))
         already_recovered = set(sesion.asistencias.filter(
             estado=Asistencia.Estado.RECUPERACION
@@ -314,9 +332,10 @@ class SesionRosterView(LoginRequiredMixin, View):
                     values = form.cleaned_data
                     plan = values["cliente_plan"]
                     state = values["estado"]
-                    if not state:
-                        continue
                     existing = current.get(plan.pk)
+                    if not state and existing and form["estado"].html_name not in request.POST:
+                        form.add_error("estado", "Selecciona Sin marcar para retirar la asistencia.")
+                        invalid = True
                     if existing:
                         recovery = getattr(existing, "recuperacion_generada", None)
                         used = recovery and recovery.estado == RecuperacionClase.Estado.UTILIZADA
@@ -346,7 +365,11 @@ class SesionRosterView(LoginRequiredMixin, View):
                             asistencia_origen__cliente_plan=plan,
                             asistencia_origen__sesion__fecha__year=sesion.fecha.year,
                             asistencia_origen__sesion__fecha__month=sesion.fecha.month,
+                            asistencia_origen__sesion__fecha__lte=sesion.fecha,
                             estado=RecuperacionClase.Estado.PENDIENTE,
+                        ).exclude(
+                            asistencia_origen__sesion__fecha=sesion.fecha,
+                            asistencia_origen__sesion__hora__gte=sesion.hora,
                         ).exists()
                         if not eligible:
                             form.add_error("estado", "No hay una recuperación pendiente de esta mensualidad para el mes de la sesión.")
@@ -371,16 +394,54 @@ class SesionRosterView(LoginRequiredMixin, View):
                             asistencia_origen__cliente_plan=plan,
                             asistencia_origen__sesion__fecha__year=sesion.fecha.year,
                             asistencia_origen__sesion__fecha__month=sesion.fecha.month,
+                            asistencia_origen__sesion__fecha__lte=sesion.fecha,
                             estado=RecuperacionClase.Estado.PENDIENTE,
+                        ).exclude(
+                            asistencia_origen__sesion__fecha=sesion.fecha,
+                            asistencia_origen__sesion__hora__gte=sesion.hora,
                         ).order_by("asistencia_origen__sesion__fecha", "asistencia_origen__sesion__hora", "pk").first()
                         if credito is None:
                             form.add_error("estado", "La recuperación ya no está disponible. Recarga la sesión.")
                             return self.render_to_response(request, sesion, roster, formset)
                         creditos[plan.pk] = credito
                     for form in formset:
+                        if form.cleaned_data["estado"]:
+                            continue
+                        existing = Asistencia.objects.filter(
+                            sesion=sesion, cliente_plan=form.cleaned_data["cliente_plan"],
+                        ).first()
+                        if existing and RecuperacionClase.objects.select_for_update().filter(
+                            asistencia_origen=existing, estado=RecuperacionClase.Estado.UTILIZADA,
+                        ).exists():
+                            form.add_error("estado", "Esta cancelación ya se recuperó; conserva el registro para mantener el historial.")
+                            return self.render_to_response(request, sesion, roster, formset)
+                    for form in formset:
                         values = form.cleaned_data
                         state = values["estado"]
                         if not state:
+                            existing = Asistencia.objects.filter(
+                                sesion=sesion, cliente_plan=values["cliente_plan"],
+                            ).first()
+                            if existing:
+                                anteriores = list(RecuperacionClase.objects.filter(
+                                    asistencia_origen__cliente_plan=values["cliente_plan"],
+                                    asistencia_origen__sesion__fecha=sesion.fecha,
+                                    asistencia_origen__sesion__hora__lt=sesion.hora,
+                                    estado=RecuperacionClase.Estado.INVALIDADA,
+                                ).select_related("asistencia_origen__sesion"))
+                                RecuperacionClase.objects.filter(asistencia_recuperacion=existing).update(
+                                    asistencia_recuperacion=None, estado=RecuperacionClase.Estado.PENDIENTE,
+                                )
+                                RecuperacionClase.objects.filter(asistencia_origen=existing).delete()
+                                existing.delete()
+                                for credito in anteriores:
+                                    origen = credito.asistencia_origen
+                                    if origen.genera_recuperacion and not Asistencia.objects.filter(
+                                        cliente_plan=values["cliente_plan"], estado=Asistencia.Estado.PRESENTE,
+                                        sesion__fecha=sesion.fecha, sesion__hora__gt=origen.sesion.hora,
+                                    ).exists():
+                                        credito.estado = RecuperacionClase.Estado.PENDIENTE
+                                        credito.save(update_fields=["estado"])
                             continue
                         asistencia, _ = Asistencia.objects.update_or_create(
                             sesion=sesion,
@@ -428,7 +489,7 @@ class SesionRosterView(LoginRequiredMixin, View):
                 if any(form.cleaned_data["estado"] for form in formset):
                     messages.success(request, "Asistencia guardada. Las clientas sin marcar siguen disponibles para otro bloque.")
                 else:
-                    messages.info(request, "No se registraron asistencias. Marca un estado para las clientas de este bloque.")
+                    messages.success(request, "Cambios guardados. Las clientas sin marcar quedan disponibles para otro bloque.")
                 return redirect("asistencias:roster", pk=sesion.pk)
         return self.render_to_response(request, sesion, roster, formset)
 
@@ -465,6 +526,7 @@ class SesionRosterView(LoginRequiredMixin, View):
             "rows": rows,
             "formset": formset,
             "total_alumnas": len(roster),
+            "roster_plans": sorted({item.plan for item in roster}, key=lambda plan: plan.nombre),
             "now_local": timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
         })
 

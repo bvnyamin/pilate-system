@@ -175,6 +175,19 @@ function enhanceCancelDateTime(source) {
 }
 
 document.querySelectorAll("[data-attendance-card]").forEach((card) => {
+    let selected = card.querySelector("[data-attendance-state]:checked");
+    card.querySelectorAll("[data-attendance-state]").forEach((input) => {
+        input.addEventListener("click", () => {
+            if (input === selected && input.value) {
+                const empty = card.querySelector('[data-attendance-state][value=""]');
+                empty.checked = true;
+                selected = empty;
+                empty.dispatchEvent(new Event("change", { bubbles: true }));
+            } else {
+                selected = input;
+            }
+        });
+    });
     const cancelFields = card.querySelector("[data-cancel-fields]");
     const initialCancel = card.querySelector('[data-attendance-state][value="cancelo"]:checked');
     cancelFields.querySelectorAll(".aldra-datetime-display").forEach((field) => { field.required = Boolean(initialCancel); });
@@ -219,7 +232,7 @@ document.querySelectorAll("[data-session-form]").forEach((form) => {
             return;
         }
 
-        const selected = form.querySelector('[data-session-time]:checked')?.value;
+        const selected = new Set(Array.from(form.querySelectorAll('[data-session-time]:checked'), input => input.value));
         const radioName = form.querySelector("[data-session-time]")?.name || "hora";
         availability.textContent = "Buscando horarios…";
         slotPicker.setAttribute("aria-busy", "true");
@@ -247,15 +260,15 @@ document.querySelectorAll("[data-session-form]").forEach((form) => {
                     const label = document.createElement("label");
                     label.className = `attendance-time-option${slot.available ? "" : " is-unavailable"}`;
                     const radio = document.createElement("input");
-                    radio.type = "radio";
+                    radio.type = "checkbox";
                     radio.name = radioName;
                     radio.value = slot.value;
                     radio.id = `id_hora_${slot.value.replace(/\D/g, "")}`;
-                    radio.required = true;
+                    radio.required = false;
                     radio.disabled = !slot.available;
                     radio.dataset.sessionTime = "true";
                     radio.setAttribute("aria-label", `${slot.label}${slot.available ? "" : ", ocupado"}`);
-                    if (slot.value === selected && slot.available) radio.checked = true;
+                    if (selected.has(slot.value) && slot.available) radio.checked = true;
                     if (slot.available) availableCount += 1;
                     const timeText = document.createElement("span");
                     timeText.textContent = slot.label;
@@ -269,7 +282,7 @@ document.querySelectorAll("[data-session-form]").forEach((form) => {
                 slotPicker.append(section);
             }
             availability.textContent = availableCount
-                ? "Elige un horario disponible. Los ocupados están deshabilitados."
+                ? "Elige uno o varios horarios disponibles. Los ocupados están deshabilitados."
                 : "No quedan horarios disponibles para este día.";
         } catch (error) {
             if (requestNumber !== latestRequest) return;

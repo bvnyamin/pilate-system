@@ -28,7 +28,7 @@
                                             <div class="attendance-time-grid">
                                                 {% for slot in group.slots %}
                                                     <label class="attendance-time-option{% if not slot.available %} is-unavailable{% endif %}">
-                                                        <input type="radio" name="{{ field.html_name }}" value="{{ slot.value }}" id="{{ field.auto_id }}_{{ forloop.parentloop.counter }}_{{ forloop.counter }}" data-session-time required aria-label="{{ slot.label }}"{% if field.value == slot.value %} checked{% endif %}{% if not slot.available %} disabled{% endif %}>
+                                                        <input type="checkbox" name="{{ field.html_name }}" value="{{ slot.value }}" id="{{ field.auto_id }}_{{ forloop.parentloop.counter }}_{{ forloop.counter }}" data-session-time aria-label="{{ slot.label }}"{% if slot.value in field.value %} checked{% endif %}{% if not slot.available %} disabled{% endif %}>
                                                         <span>{{ slot.label }}</span>
                                                         <small data-slot-status>{% if not slot.available %}Ocupado{% endif %}</small>
                                                     </label>
@@ -52,9 +52,9 @@
         </section>
         <div class="form-actions">
             <a class="btn btn-outline-light" href="{% url 'asistencias:list' %}">Cancelar</a>
-            <button class="btn btn-primary" type="submit"><i class="bi bi-check2" aria-hidden="true"></i> Crear sesión</button>
+            <button class="btn btn-primary" type="submit"><i class="bi bi-check2" aria-hidden="true"></i> Crear sesiones</button>
         </div>
     </form>
 </div>
 {% endblock %}
-{% block extra_js %}<script src="{% static 'js/asistencias.js' %}?v=3"></script>{% endblock %}
+{% block extra_js %}<script src="{% static 'js/asistencias.js' %}?v=11"></script>{% endblock %}

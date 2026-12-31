@@ -102,6 +102,45 @@ class AsistenciaModelTests(TestCase):
 
 
 class AsistenciaViewsTests(TestCase):
+    def test_desmarcar_asistencia_guardada_devuelve_clase(self):
+        asistencia = Asistencia.objects.create(
+            sesion=self.sesion, cliente_plan=self.mensualidad, estado=Asistencia.Estado.PRESENTE,
+        )
+        url = reverse("asistencias:roster", args=[self.sesion.pk])
+        self.assertContains(self.client.get(url), "Sin marcar")
+        response = self.client.post(url, {
+            "form-TOTAL_FORMS": "1", "form-INITIAL_FORMS": "1",
+            "form-0-cliente_plan": self.mensualidad.pk, "form-0-estado": "",
+        })
+        self.assertRedirects(response, url)
+        self.assertFalse(Asistencia.objects.filter(pk=asistencia.pk).exists())
+        self.assertEqual(self.mensualidad.clases_restantes, self.plan.clases_por_mes)
+
+    def test_desmarcar_recuperacion_libera_credito_y_protege_origen_utilizado(self):
+        origen = Sesion.objects.create(fecha=self.sesion.fecha, hora=time(8))
+        cancelacion = Asistencia.objects.create(
+            sesion=origen, cliente_plan=self.mensualidad, estado=Asistencia.Estado.CANCELO,
+            motivo_cancelacion="Avisó", fecha_aviso_cancelacion=timezone.make_aware(datetime(2026, 9, 15, 4)),
+        )
+        destino = Asistencia.objects.create(
+            sesion=self.sesion, cliente_plan=self.mensualidad, estado=Asistencia.Estado.RECUPERACION,
+        )
+        credito = RecuperacionClase.objects.create(
+            asistencia_origen=cancelacion, asistencia_recuperacion=destino,
+            estado=RecuperacionClase.Estado.UTILIZADA,
+        )
+        datos = {
+            "form-TOTAL_FORMS": "1", "form-INITIAL_FORMS": "1",
+            "form-0-cliente_plan": self.mensualidad.pk, "form-0-estado": "",
+        }
+        self.assertEqual(self.client.post(reverse("asistencias:roster", args=[origen.pk]), datos).status_code, 200)
+        self.assertTrue(Asistencia.objects.filter(pk=cancelacion.pk).exists())
+        url = reverse("asistencias:roster", args=[self.sesion.pk])
+        self.assertRedirects(self.client.post(url, datos), url)
+        credito.refresh_from_db()
+        self.assertEqual(credito.estado, RecuperacionClase.Estado.PENDIENTE)
+        self.assertIsNone(credito.asistencia_recuperacion_id)
+
     def test_clientas_sin_marcar_se_registran_en_otro_bloque(self):
         otra = Cliente.objects.create(nombres="Ana", apellidos="Zapata")
         otro_plan = ClientePlan.objects.create(
@@ -245,10 +284,53 @@ class AsistenciaViewsTests(TestCase):
         created = Sesion.objects.get(fecha=date(2026, 9, 16), hora=time(19, 0))
         self.assertRedirects(response, reverse("asistencias:roster", kwargs={"pk": created.pk}))
 
+    def test_create_multiple_sessions_and_reject_occupied_batch(self):
+        url = reverse("asistencias:create")
+        data = {"fecha": "2026-09-16", "hora": ["08:00", "17:00", "19:00"], "nombre": "Clase múltiple"}
+        self.assertRedirects(self.client.post(url, data), reverse("asistencias:list") + "?fecha=2026-09-16")
+        self.assertEqual(Sesion.objects.filter(fecha=date(2026, 9, 16)).count(), 3)
+        response = self.client.post(url, {**data, "hora": ["08:00", "09:00"]})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Sesion.objects.filter(fecha=date(2026, 9, 16), hora=time(9)).exists())
+        self.assertEqual(self.client.post(url, {**data, "hora": []}).status_code, 200)
+
+    def test_same_day_cancel_can_recover_later_only_once(self):
+        origen = Sesion.objects.create(fecha=self.sesion.fecha, hora=time(8))
+        cancelacion = Asistencia.objects.create(
+            sesion=origen, cliente_plan=self.mensualidad,
+            estado=Asistencia.Estado.CANCELO, motivo_cancelacion="Avisó",
+            fecha_aviso_cancelacion=timezone.make_aware(datetime(2026, 9, 15, 4)),
+        )
+        credito = RecuperacionClase.objects.create(asistencia_origen=cancelacion)
+        url = reverse("asistencias:roster", args=[self.sesion.pk])
+        self.assertContains(self.client.get(url), "Recuperó (usar clase pendiente)")
+        datos = {
+            "form-TOTAL_FORMS": "1", "form-INITIAL_FORMS": "1",
+            "form-0-cliente_plan": self.mensualidad.pk, "form-0-estado": Asistencia.Estado.RECUPERACION,
+        }
+        self.assertRedirects(self.client.post(url, datos), url)
+        credito.refresh_from_db()
+        self.assertEqual(credito.estado, RecuperacionClase.Estado.UTILIZADA)
+        self.client.post(url, datos)
+        self.assertEqual(self.mensualidad.asistencias.count(), 2)
+        self.assertEqual(self.mensualidad.clases_utilizadas, 0)
+        tarde = Sesion.objects.create(fecha=self.sesion.fecha, hora=time(19))
+        self.assertEqual(self.client.get(reverse("asistencias:roster", args=[tarde.pk])).context["total_alumnas"], 0)
+
+    def test_future_cancellation_credit_is_not_offered(self):
+        origen = Sesion.objects.create(fecha=self.sesion.fecha, hora=time(19))
+        cancelacion = Asistencia.objects.create(
+            sesion=origen, cliente_plan=self.mensualidad, estado=Asistencia.Estado.CANCELO,
+            motivo_cancelacion="Avisó", fecha_aviso_cancelacion=timezone.make_aware(datetime(2026, 9, 15, 14)),
+        )
+        RecuperacionClase.objects.create(asistencia_origen=cancelacion)
+        self.assertNotContains(self.client.get(reverse("asistencias:roster", args=[self.sesion.pk])), "Recuperó (usar clase pendiente)")
+
     def test_new_session_form_shows_schedule_blocks_and_available_slots(self):
         response = self.client.get(reverse("asistencias:create"), {"fecha": "2026-09-15"})
 
         self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'value="2026-09-15"')
         self.assertContains(response, "Bloque matutino")
         self.assertContains(response, "Bloque vespertino")
         self.assertContains(response, "08:00 hrs")
